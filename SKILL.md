@@ -1,6 +1,6 @@
 ---
 name: document-to-markdown
-description: Use when converting PDF, EPUB, or DOCX files, books, papers, reports, or folders of documents to Markdown; rejecting legacy DOC files that must first be saved as DOCX with WPS or another office suite; extracting document images; repairing Markdown heading structure; publishing source files beside readable Markdown; or, only when explicitly requested with the exact parallel-repair trigger, repairing an already converted document's content and formatting through parallel agents.
+description: Use when converting PDF, EPUB, or DOCX files, books, papers, reports, or folders of documents to Markdown; rejecting legacy DOC files that must first be saved as DOCX with WPS or another office suite; converting an open-source Git book repository (rst/md documentation repo, Hugo docs site) into one single-file Markdown book with images externalized to the NotePix GitHub asset repo and jsDelivr CDN; deciding whether a repo needs slim rebuild (single orphan commit, force push) by measured size; detecting the Obsidian NotePix plugin and GitHub CLI before converting and recommending setup when missing; extracting document images; repairing Markdown heading structure; publishing source files beside readable Markdown; or, only when explicitly requested with the exact parallel-repair trigger, repairing an already converted document's content and formatting through parallel agents.
 ---
 
 # document-to-markdown
@@ -9,20 +9,91 @@ description: Use when converting PDF, EPUB, or DOCX files, books, papers, report
 
 ## 模式路由
 
-本 skill 有两个互斥模式，默认永远是普通模式：
+本 skill 有三个互斥模式，默认永远是普通模式：
 
 - **普通转换/审查**：转换新文档，或由当前 agent 对已转换 Markdown 做常规检查与局部修复。适用于所有没有显式高成本授权的请求。
+- **仓库书籍（repo-book）**：输入是一个开源 Git 仓库（Sphinx/rst 文档库、Hugo 文档站、或本身就是多文件书的仓库），产出一本单文件 Markdown 书。用户给出仓库地址和存放位置即触发；详见 [仓库书籍模式](#仓库书籍模式repo-book)。确定性阶段由 `scripts/repo_book.py` 承担。
 - **`parallel-repair`**：对已经转换的文档同时修复内容和格式，使用宿主原生的并行多智能体、独立审查、哈希门禁和最终原子发布。它只在用户当前请求逐字包含 `并行多智能体修复` 或 `[parallel-repair]` 时启用。
 
 “修复文档”“提高质量”“繁体转简体”“优化 Obsidian 阅读体验”等近义表达都不得触发 `parallel-repair`。触发词还必须是要求立即执行文档修复的动作指令；讨论本规则、引用调用示例或明确说“不要并行多智能体修复”都不触发。没有精确触发词时，不得因为文档很长、存在双语参考或质量要求高而自行启动子 agent；也不要反问用户是否要开启高成本模式。精确触发词本身就是本次任务的大量 token 授权，但不授权覆盖或删除原文件。
 
 一旦显式触发，先完整阅读 [显式并行多智能体修复](references/parallel-repair.md) 和 [worker 合同](references/parallel-worker-contracts.md)，把该流程加入工作计划，再执行任何写入。写入前必须用当前宿主的原生能力确认它支持并行 agent 和用户指定的 worker 模型；无法确认或无法选择该模型时，停止并汇报，不得静默换模型。确定性脚本不得直接调用任何模型厂商 API。
 
+仓库书籍模式不会因近似表达误触发：只有当用户明确给出一个 Git 仓库地址并要求“做成书/转成一本 md/入库”时才进入；单纯给文档文件仍走普通模式。
+
 一句话调用示例：
 
 ```text
-$document-to-markdown 并行多智能体修复《The PARA Method (English)》：参考《The PARA Method (繁體中文)》，用用户指定的 worker 模型生成简体中文版。
+$document-to-markdown 把 https://github.com/Embedfire/embed_linux_tutorial 做成一本 md，放到 embedded-linux-app-dev 的 sources/books/ 下。
 ```
+
+## 仓库书籍模式（repo-book）
+
+把一个开源 Git 书籍仓库变成“单文件 Markdown + 图床外链 + 纯文本仓库”的自维护书。参考成品：`embedded-linux-app-dev/sources/books/embed_linux_tutorial`（野火 i.MX 指南，2026-11-27 完成：258MB → 1MB 级、图走 jsDelivr、单提交重建）。
+
+### 环境预检（preflight，先于一切写入）
+
+```bash
+python "<skill_dir>/scripts/repo_book.py" preflight --vault "<vault_root>" --upstream "<owner/repo>"
+```
+
+检测四项：git、gh（含登录账号与 scopes）、pandoc、Obsidian NotePix 插件（读 `<vault>/.obsidian/plugins/notepix/data.json`）。处置规则：
+
+- **NotePix 缺失**：向用户说明“图片上 GitHub 图床 + jsDelivr CDN 需要该插件”，用户同意安装则一条龙配置（安装插件 → 用户本人在插件里填 GitHub 用户名、图床仓库名、令牌——令牌必须本人填，agent 不代填不读取）；用户拒绝则图片保留本地相对路径，照样交付。
+- **NotePix 已配置**：询问用户图片是否走“GitHub 图床 + jsDelivr 外链”替换本地路径；对各类文档（普通转换和仓库书籍）同样生效。
+- **gh 未安装/未登录**：仓库书籍模式需要 fork 与图床推送时，提示用户安装并 `gh auth login`；用户拒绝则降级为只转换不上传。
+- **fork 已存在**（`gh repo view <owner/repo>` 成功即视为已 fork）：跳过 fork，直接 fetch。
+
+### fork 与远端源切换
+
+上游是公开库时先 `gh repo fork <owner/repo> --clone=false`，fork 后把工作 clone 的 origin 指向 fork：`git remote set-url origin git@github.com:<user>/<repo>.git`（上游另存为 upstream）。私有库或用户拒绝 fork 时直接读上游只读地址。
+
+### 计划（plan，用测量说话）
+
+```bash
+python "<skill_dir>/scripts/repo_book.py" plan <local_repo> --url <repo_url>
+```
+
+输出 pack/worktree/blob 三个体积与 `needs_slim` 决策（阈值 20MB）。向用户汇报计划时要包含：合并模式、图片去向、是否瘦身重建，**强推是不可逆动作，必须单独获得用户确认**。
+
+### 快照与提取（snapshot/extract，确定性）
+
+```bash
+python "<skill_dir>/scripts/repo_book.py" snapshot <repo_url> <work_dir> --depth 1
+python "<skill_dir>/scripts/repo_book.py" export <local_repo> <export_dir>   # git archive HEAD，零历史
+python "<skill_dir>/scripts/repo_book.py" catalog <export_dir>               # 识别 hugo-site/plain
+python "<skill_dir>/scripts/repo_book.py" extract <export_dir> --title "书名" --out book.md [--cdn-base <jsDelivr base>]
+```
+
+- 章节顺序以文档自身为准：Sphinx 仓库解析根 `index.rst` 的 `toctree` 分节（caption 保序）；Hugo 站按 `content/` 自然序；无结构的仓库按编号文件名自然序，歧义时报告 `ambiguous` 交 agent 判断，不静默猜。
+- rst 子集转换：下划线标题（`=`→H2、`-`→H3、`~`→H4，按文件内层级）、`image/figure` 指令及选项行、`code-block` 及选项、`|name| image::` 替换定义、字面块转围栏；丢弃 `vim:` modeline 与无正文的指令行。
+- 图片重写：给定 `--cdn-base` 时按“原仓库相对路径”逐一映射为 jsDelivr URL，保持目录结构，缺失文件在发布前逐一核对（`gh api` 列远端树比对，缺失 0 才算过）。
+- frontmatter 固定五字段（type/书名/主题/作者/语言）+ `heading_policy: chapter-h1`，符合目标库书架规则。
+
+### 体积分级处置（用户已确认的既定策略）
+
+- **pack 与 HEAD 内容均 < 20MB**：不重写历史。产物正常提交推送，保留上游提交历史，子模块指针照常更新。
+- **超过 20MB**：走瘦身重建——大文件（SDK/安装包/巨型二进制）与图片移出仓库，图片降采样后上传图床，`git archive` 导出后**孤儿单提交重建**，bundle 全量备份旧历史，强推覆盖远端（需用户单独确认强推）。删除的代码与安装包在《附件与代码说明.md》里写明上游链接，不得只删无交代。
+- 汇报数字必须用实测（`du`、`git count-objects`、全新 clone 验证），不得估算。
+
+### 发布与父仓库
+
+```bash
+python "<skill_dir>/scripts/repo_book.py" publish <repo_dir> <export_dir> --md book.md --filename "书名.md" --upstream-url <upstream> --message "commit message"
+```
+
+publish 生成纯文本工作树（书 md + LICENSE 实体化 + 附件说明 + .gitignore）并单提交，**绝不推送**。推送、强推、图床上传、父仓库子模块指针更新都由 agent 在用户确认后执行，执行后用 `git ls-remote` 核验远端 ref（本地 ref 不算数）。
+
+父仓库按目标库的书籍入库规则登记：登记到资料索引、给入口文档打 `type: book`、子模块指针随提交推送。
+
+### 验收清单（repo-book）
+
+- 单文件 md 标题层级连续（H2 起步、无空标题、无 H7），代码块围栏配对。
+- 图片链接全部指向图床且远端逐一存在（`gh api .../git/trees` 比对缺失 0）；未走图床时全部本地存在。
+- 仓库内无二进制附件（`git ls-files` 抽查扩展名）；`.gitignore` 覆盖 exe/run/zip/pdf 等。
+- 《附件与代码说明.md》写明图片位置、代码与安装包的上游链接。
+- 远端 ref 与本地 HEAD 一致；父仓库子模块指针已推。
+- 体积对比用实测数字汇报（before/after pack、clone 实测）。
 
 ## 核心原则
 
@@ -172,6 +243,8 @@ python -m unittest discover -s "<skill_dir>/tests" -v
 python "<skill_creator_dir>/scripts/quick_validate.py" "<skill_dir>"
 ```
 
+仓库书籍模式的测试在 `tests/test_repo_book.py`（rst 子集转换、toctree 顺序、体积分级、目录识别、合并与图片映射）；改 `repo_book` 模块后必须全量重跑。
+
 `parallel-repair` 还必须运行：
 
 ```bash
@@ -203,3 +276,4 @@ python "<skill_dir>/scripts/repair.py" publish --manifest "<work_dir>/manifest.j
 - 复杂表格按表格策略改写为管道表；除此之外表格内容、公式编号和图片 caption 不做额外语义改写。
 - 当前注册 PDF、EPUB、DOCX，并为 DOC 提供拒绝提示；新增格式时添加适配器并在统一注册表中登记。
 - `parallel-repair` 的翻译与表达质量仍取决于宿主是否真的支持用户指定模型；能力不可用时必须在写入前停止，脚本不会替宿主调用外部模型。
+- 仓库书籍模式的 rst 转换只覆盖常用子集（标题、图片、代码块、替换图、字面块）；复杂 rst（自定义 role、交叉引用编号、复杂表格指令）由 agent 审查补齐，不能盲信脚本输出。图床外链在离线环境不可见，需要离线阅读时保留本地图片方案。
